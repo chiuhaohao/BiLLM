@@ -111,10 +111,13 @@ def get_loaders(name, nsamples=128, seed=0, seqlen=2048, model=''):
     
     if 'wikitext2' in name:
         loaders= get_wikitext2(nsamples, seed, seqlen, model, tokenizer)
-    if 'ptb' in name:
-        loaders= get_ptb(nsamples, seed, seqlen, model, tokenizer)
-    if 'c4' in name:
-        loaders= get_c4(nsamples, seed, seqlen, model, tokenizer)
+    elif 'ptb' in name or 'c4' in name:
+        print(f"Warning: dataset '{name}' not implemented — skipping.")
+        return None, None
+    # if 'ptb' in name:
+    #     loaders= get_ptb(nsamples, seed, seqlen, model, tokenizer)
+    # if 'c4' in name:
+    #     loaders= get_c4(nsamples, seed, seqlen, model, tokenizer)
     directory='/'.join(cache_file.split('/')[:-1])
     if not os.path.exists(directory):
         os.makedirs(directory)

@@ -27,7 +27,15 @@ def get_model(model):
 
         model = LlamaForCausalLM.from_pretrained(model, torch_dtype="auto")
         model.seqlen = 2048
+    elif "qwen2" in model.lower():
+        from transformers import Qwen2ForCausalLM
+
+        model = Qwen2ForCausalLM.from_pretrained(model, torch_dtype="auto")
+        model.seqlen = model.config.max_position_embeddings
+        
+        
     return model
+
 
 
 '''
@@ -63,6 +71,12 @@ def quant_sequential(model, dataloader, dev):
         layers = model.model.layers
         model.model.embed_tokens = model.model.embed_tokens.to(dev)
         model.model.norm = model.model.norm.to(dev)
+    elif "qwen2" in args.model.lower():
+        layers = model.model.layers
+        model.model.embed_tokens = model.model.embed_tokens.to(dev)
+        model.model.norm = model.model.norm.to(dev)
+        model.model.rotary_emb = model.model.rotary_emb.to(dev)
+    
     layers[0] = layers[0].to(dev)
 
     dtype = next(iter(model.parameters())).dtype
@@ -75,6 +89,9 @@ def quant_sequential(model, dataloader, dev):
         def __init__(self, module):
             super().__init__()
             self.module = module
+            # Copy attention_type for Qwen2 compatibility
+            if hasattr(module, 'attention_type'):
+                self.attention_type = module.attention_type
 
         def forward(self, inp, **kwargs):
             inps[cache["i"]] = inp
@@ -107,12 +124,25 @@ def quant_sequential(model, dataloader, dev):
     elif "llama" in args.model:
         model.model.embed_tokens = model.model.embed_tokens.cpu()
         model.model.norm = model.model.norm.cpu()
+    elif "qwen2" in args.model.lower():
+        model.model.embed_tokens = model.model.embed_tokens.cpu()
+        model.model.norm = model.model.norm.cpu()
+        model.model.rotary_emb = model.model.rotary_emb.cpu()
+    
     torch.cuda.empty_cache()
 
     outs = torch.zeros_like(inps)
     attention_mask = cache["attention_mask"]
 
     print("Ready.")
+    
+    # Prepare for Qwen2: compute position_embeddings if needed
+    qwen2_mode = "qwen2" in args.model.lower()
+    if qwen2_mode:
+        from transformers.cache_utils import DynamicCache
+        seq_len = model.seqlen
+        position_ids = torch.arange(seq_len, dtype=torch.long, device=dev).unsqueeze(0)
+        position_ids = position_ids.expand(args.nsamples, -1)
     
     for i in range(len(layers)):
         layer = layers[i].to(dev)
@@ -146,8 +176,20 @@ def quant_sequential(model, dataloader, dev):
         handles = []
         for name in gptq:
             handles.append(subset[name].register_forward_hook(add_batch(name)))
+        
         for j in range(args.nsamples):
-            outs[j] = layer(inps[j].unsqueeze(0), attention_mask=attention_mask)[0]
+            if qwen2_mode:
+                pos_emb = model.model.rotary_emb(inps[j].unsqueeze(0), position_ids[j].unsqueeze(0))
+                outs[j] = layer(
+                    inps[j].unsqueeze(0), 
+                    attention_mask=attention_mask,
+                    position_ids=position_ids[j].unsqueeze(0),
+                    position_embeddings=pos_emb,
+                    past_key_values=DynamicCache()
+                )[0]
+            else:
+                outs[j] = layer(inps[j].unsqueeze(0), attention_mask=attention_mask)[0]
+        
         for h in handles:
             h.remove()
 
@@ -161,7 +203,17 @@ def quant_sequential(model, dataloader, dev):
             gptq[name].free()
 
         for j in range(args.nsamples):
-            outs[j] = layer(inps[j].unsqueeze(0), attention_mask=attention_mask)[0]
+            if qwen2_mode:
+                pos_emb = model.model.rotary_emb(inps[j].unsqueeze(0), position_ids[j].unsqueeze(0))
+                outs[j] = layer(
+                    inps[j].unsqueeze(0), 
+                    attention_mask=attention_mask,
+                    position_ids=position_ids[j].unsqueeze(0),
+                    position_embeddings=pos_emb,
+                    past_key_values=DynamicCache()
+                )[0]
+            else:
+                outs[j] = layer(inps[j].unsqueeze(0), attention_mask=attention_mask)[0]
 
         layers[i] = layer.cpu()
         del layer
@@ -171,8 +223,8 @@ def quant_sequential(model, dataloader, dev):
         inps, outs = outs, inps
 
     model.config.use_cache = use_cache
-
-
+    
+    
 if __name__ == "__main__":
     import argparse
     from datautils import *
@@ -287,9 +339,10 @@ if __name__ == "__main__":
         model.save_pretrained(save_file)
 
     for dataset in ["wikitext2", "ptb", "c4"]:
-        dataloader, testloader = get_loaders(
-            dataset, seed=args.seed, seqlen=model.seqlen, model=args.model
-        )
+        result = get_loaders(dataset, seed=args.seed, seqlen=model.seqlen, model=args.model)
+        if result == (None, None):
+            continue
+        dataloader, testloader = result
         print(dataset)
         if "opt" in args.model:
             from eval_ppl_utils import opt_eval
@@ -299,3 +352,9 @@ if __name__ == "__main__":
             from eval_ppl_utils import llama_eval
 
             llama_eval(model, testloader, device, dataset, args.log_wandb)
+        elif "qwen2" in args.model:
+            from eval_ppl_utils import qwen2_eval
+
+            qwen2_eval(model, testloader, device, dataset, args.log_wandb)
+            
+            

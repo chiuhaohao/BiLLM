@@ -1,0 +1,7 @@
+run qwen2.5-0.5b quant
+
+nohup python3 run.py Qwen/Qwen2.5-0.5B wikitext2 braq --blocksize 128 --salient_metric hessian --device "cuda:0" > run_qwen2.log &
+
+run qwen2.5-0.5b eval
+
+nohup python3 run_eval_only.py Qwen/Qwen2.5-0.5B wikitext2 braq --blocksize 128 --salient_metric hessian --device "cuda:0" > run_qwen2_eval.log
