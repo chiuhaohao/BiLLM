@@ -32,6 +32,12 @@ def get_model(model):
 
         model = Qwen2ForCausalLM.from_pretrained(model, torch_dtype="auto")
         model.seqlen = model.config.max_position_embeddings
+    elif "qwen3" in model.lower():
+        from transformers import AutoModelForCausalLM
+
+        model = AutoModelForCausalLM.from_pretrained(model, dtype="auto")
+        # Limit seqlen for memory efficiency - use a smaller value for quantization
+        model.seqlen = min(model.config.max_position_embeddings, 2048)
         
         
     return model
@@ -227,6 +233,7 @@ def quant_sequential(model, dataloader, dev):
     
 if __name__ == "__main__":
     import argparse
+    import sys
     from datautils import *
 
     def list_of_ints(arg):
@@ -234,6 +241,18 @@ if __name__ == "__main__":
     
     def list_of_floats(arg):
         return list(map(float, arg.split(',')))
+
+    # Set up logging to both file and console
+    class Tee:
+        def __init__(self, *files):
+            self.files = files
+        def write(self, obj):
+            for f in self.files:
+                f.write(obj)
+                f.flush()
+        def flush(self):
+            for f in self.files:
+                f.flush()
 
     parser = argparse.ArgumentParser()
 
@@ -308,8 +327,28 @@ if __name__ == "__main__":
     parser.add_argument(
         "--log_wandb", action="store_true", help="Whether to log to wandb."
     )
+    parser.add_argument(
+        "--log_file", type=str, default="", help="Log file path. If empty, only print to console."
+    )
+    parser.add_argument(
+        "--tee", action="store_true", help="Print to both console and log file."
+    )
 
     args = parser.parse_args()
+    
+    # Set up logging
+    if args.log_file and args.tee:
+        log_file = open(args.log_file, 'w')
+        sys.stdout = Tee(sys.stdout, log_file)
+        sys.stderr = Tee(sys.stderr, log_file)
+        print(f"Logging to both console and {args.log_file}")
+    elif args.log_file:
+        log_file = open(args.log_file, 'w')
+        sys.stdout = log_file
+        sys.stderr = log_file
+        print(f"Logging to {args.log_file} only")
+    else:
+        print("Logging to console only")
     groupsize = args.blocksize
 
     device = args.device
@@ -346,28 +385,46 @@ if __name__ == "__main__":
     
     # Load model for eval if not already loaded
     if not args.load_quantized:
-        model = get_model(args.model)
-        model.eval()
+        try:
+            print("Loading model for evaluation...")
+            model = get_model(args.model)
+            model.eval()
+            print(f"Model loaded successfully. Seqlen: {model.seqlen}")
+        except Exception as e:
+            print(f"Error loading model: {str(e)}")
+            import traceback
+            traceback.print_exc()
+            sys.exit(1)
 
     # ========== EVAL SECTION (ALWAYS RUNS) ==========
-    for dataset in ["wikitext2", "ptb", "c4"]:
+    try:
+        for dataset in ["wikitext2", "ptb", "c4"]:
 
-        result = get_loaders(dataset, seed=args.seed, seqlen=model.seqlen, model=args.model)
-        if result == (None, None):
-            continue
-        dataloader, testloader = result
-        print(dataset)
-        if "opt" in args.model.lower():
-            from eval_ppl_utils import opt_eval
+            result = get_loaders(dataset, seed=args.seed, seqlen=model.seqlen, model=args.model)
+            if result == (None, None):
+                continue
+            dataloader, testloader = result
+            print(dataset)
+            if "opt" in args.model.lower():
+                from eval_ppl_utils import opt_eval
 
-            opt_eval(model, testloader, device, dataset, args.log_wandb)
-        elif "llama" in args.model.lower():
-            from eval_ppl_utils import llama_eval
+                opt_eval(model, testloader, device, dataset, args.log_wandb)
+            elif "llama" in args.model.lower():
+                from eval_ppl_utils import llama_eval
 
-            llama_eval(model, testloader, device, dataset, args.log_wandb)
-        elif "qwen2" in args.model.lower():
-            from eval_ppl_utils import qwen2_eval
-            qwen2_eval(model, testloader, device, dataset, args.log_wandb)
-        else:
-            print("Unknown model:", args.model)
+                llama_eval(model, testloader, device, dataset, args.log_wandb)
+            elif "qwen2" in args.model.lower():
+                from eval_ppl_utils import qwen2_eval
+                qwen2_eval(model, testloader, device, dataset, args.log_wandb)
+            elif "qwen3" in args.model.lower():
+                from eval_ppl_utils import qwen3_eval
+                qwen3_eval(model, testloader, device, dataset, args.log_wandb)
+            else:
+                print("Unknown model:", args.model)
+            
+    except Exception as e:
+        print(f"Error during evaluation: {str(e)}")
+        import traceback
+        traceback.print_exc()
+        sys.exit(1)
             

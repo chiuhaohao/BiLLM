@@ -26,12 +26,18 @@ def get_model(model):
         from transformers import LlamaForCausalLM
 
         model = LlamaForCausalLM.from_pretrained(model, torch_dtype="auto")
-        model.seqlen = 2048
+        model.seqlen = 1024
     elif "qwen2" in model.lower():
         from transformers import Qwen2ForCausalLM
 
         model = Qwen2ForCausalLM.from_pretrained(model, torch_dtype="auto")
         model.seqlen = model.config.max_position_embeddings
+    elif "qwen3" in model.lower():
+        from transformers import AutoModelForCausalLM
+
+        model = AutoModelForCausalLM.from_pretrained(model, dtype="auto")
+        # Limit seqlen for memory efficiency - use a smaller value for quantization
+        model.seqlen = min(model.config.max_position_embeddings, 2048)
         
         
     return model
@@ -72,6 +78,11 @@ def quant_sequential(model, dataloader, dev):
         model.model.embed_tokens = model.model.embed_tokens.to(dev)
         model.model.norm = model.model.norm.to(dev)
     elif "qwen2" in args.model.lower():
+        layers = model.model.layers
+        model.model.embed_tokens = model.model.embed_tokens.to(dev)
+        model.model.norm = model.model.norm.to(dev)
+        model.model.rotary_emb = model.model.rotary_emb.to(dev)
+    elif "qwen3" in args.model.lower():
         layers = model.model.layers
         model.model.embed_tokens = model.model.embed_tokens.to(dev)
         model.model.norm = model.model.norm.to(dev)
@@ -128,6 +139,10 @@ def quant_sequential(model, dataloader, dev):
         model.model.embed_tokens = model.model.embed_tokens.cpu()
         model.model.norm = model.model.norm.cpu()
         model.model.rotary_emb = model.model.rotary_emb.cpu()
+    elif "qwen3" in args.model.lower():
+        model.model.embed_tokens = model.model.embed_tokens.cpu()
+        model.model.norm = model.model.norm.cpu()
+        model.model.rotary_emb = model.model.rotary_emb.cpu()
     
     torch.cuda.empty_cache()
 
@@ -136,9 +151,10 @@ def quant_sequential(model, dataloader, dev):
 
     print("Ready.")
     
-    # Prepare for Qwen2: compute position_embeddings if needed
+    # Prepare for Qwen2/Qwen3: compute position_embeddings if needed
     qwen2_mode = "qwen2" in args.model.lower()
-    if qwen2_mode:
+    qwen3_mode = "qwen3" in args.model.lower()
+    if qwen2_mode or qwen3_mode:
         from transformers.cache_utils import DynamicCache
         seq_len = model.seqlen
         position_ids = torch.arange(seq_len, dtype=torch.long, device=dev).unsqueeze(0)
@@ -178,7 +194,7 @@ def quant_sequential(model, dataloader, dev):
             handles.append(subset[name].register_forward_hook(add_batch(name)))
         
         for j in range(args.nsamples):
-            if qwen2_mode:
+            if qwen2_mode or qwen3_mode:
                 pos_emb = model.model.rotary_emb(inps[j].unsqueeze(0), position_ids[j].unsqueeze(0))
                 outs[j] = layer(
                     inps[j].unsqueeze(0), 
@@ -203,7 +219,7 @@ def quant_sequential(model, dataloader, dev):
             gptq[name].free()
 
         for j in range(args.nsamples):
-            if qwen2_mode:
+            if qwen2_mode or qwen3_mode:
                 pos_emb = model.model.rotary_emb(inps[j].unsqueeze(0), position_ids[j].unsqueeze(0))
                 outs[j] = layer(
                     inps[j].unsqueeze(0), 
@@ -227,6 +243,7 @@ def quant_sequential(model, dataloader, dev):
     
 if __name__ == "__main__":
     import argparse
+    import sys
     from datautils import *
 
     def list_of_ints(arg):
@@ -234,6 +251,18 @@ if __name__ == "__main__":
     
     def list_of_floats(arg):
         return list(map(float, arg.split(',')))
+
+    # Set up logging to both file and console
+    class Tee:
+        def __init__(self, *files):
+            self.files = files
+        def write(self, obj):
+            for f in self.files:
+                f.write(obj)
+                f.flush()
+        def flush(self):
+            for f in self.files:
+                f.flush()
 
     parser = argparse.ArgumentParser()
 
@@ -257,7 +286,7 @@ if __name__ == "__main__":
         "--seed", type=int, default=0, help="Seed for sampling the calibration data."
     )
     parser.add_argument(
-        "--nsamples", type=int, default=128, help="Number of calibration data samples."
+        "--nsamples", type=int, default=64, help="Number of calibration data samples."
     )
     parser.add_argument(
         "--percdamp",
@@ -308,8 +337,28 @@ if __name__ == "__main__":
     parser.add_argument(
         "--log_wandb", action="store_true", help="Whether to log to wandb."
     )
+    parser.add_argument(
+        "--log_file", type=str, default="", help="Log file path. If empty, only print to console."
+    )
+    parser.add_argument(
+        "--tee", action="store_true", help="Print to both console and log file."
+    )
 
     args = parser.parse_args()
+    
+    # Set up logging
+    if args.log_file and args.tee:
+        log_file = open(args.log_file, 'w')
+        sys.stdout = Tee(sys.stdout, log_file)
+        sys.stderr = Tee(sys.stderr, log_file)
+        print(f"Logging to both console and {args.log_file}")
+    elif args.log_file:
+        log_file = open(args.log_file, 'w')
+        sys.stdout = log_file
+        sys.stderr = log_file
+        print(f"Logging to {args.log_file} only")
+    else:
+        print("Logging to console only")
     groupsize = args.blocksize
 
     device = args.device
@@ -319,18 +368,33 @@ if __name__ == "__main__":
         model = get_model(save_file)
         model.eval()
     else: # braq
-        model = get_model(args.model)
-        model.eval()
-        tick = time.time()
-        dataloader, testloader = get_loaders(
-            args.dataset,
-            nsamples=args.nsamples,
-            seed=args.seed,
-            model=args.model,
-            seqlen=model.seqlen,
-        )
-        quant_sequential(model, dataloader, device)
-        print("quantization time:", time.time() - tick, "s")
+        try:
+            print("Loading model...")
+            model = get_model(args.model)
+            model.eval()
+            print(f"Model loaded successfully. Seqlen: {model.seqlen}")
+            
+            print("Loading data...")
+            tick = time.time()
+            dataloader, testloader = get_loaders(
+                args.dataset,
+                nsamples=args.nsamples,
+                seed=args.seed,
+                model=args.model,
+                seqlen=model.seqlen,
+            )
+            print(f"Data loaded successfully. Dataloader length: {len(dataloader)}")
+            
+            print("Starting quantization...")
+            quant_sequential(model, dataloader, device)
+            print("Quantization completed successfully!")
+            print("quantization time:", time.time() - tick, "s")
+            
+        except Exception as e:
+            print(f"Error during quantization: {str(e)}")
+            import traceback
+            traceback.print_exc()
+            sys.exit(1)
 
     if args.save:
         save_path = os.path.dirname(save_file)
@@ -356,5 +420,9 @@ if __name__ == "__main__":
             from eval_ppl_utils import qwen2_eval
 
             qwen2_eval(model, testloader, device, dataset, args.log_wandb)
+        elif "qwen3" in args.model:
+            from eval_ppl_utils import qwen3_eval
+
+            qwen3_eval(model, testloader, device, dataset, args.log_wandb)
             
             

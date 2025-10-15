@@ -5,3 +5,11 @@ nohup python3 run.py Qwen/Qwen2.5-0.5B wikitext2 braq --blocksize 128 --salient_
 run qwen2.5-0.5b eval
 
 nohup python3 run_eval_only.py Qwen/Qwen2.5-0.5B wikitext2 braq --blocksize 128 --salient_metric hessian --device "cuda:0" > run_qwen2_eval.log
+
+run qwen3-0.6b quant
+
+python3 run.py Qwen/Qwen3-0.6B wikitext2 braq --blocksize 128 --salient_metric hessian --device cuda:0 --nsamples 32 --tee --log_file run_qwen3.log
+
+run qwen3-0.6b eval
+
+nohup python3 run_eval_only.py Qwen/Qwen3-0.6B wikitext2 braq --blocksize 128 --salient_metric hessian --device "cuda:0" > run_qwen3_eval.log
